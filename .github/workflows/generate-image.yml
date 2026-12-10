@@ -1,0 +1,100 @@
+
+name: יצירת תמונות AI
+
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: 'תיאור התמונה'
+        required: true
+        type: string
+      count:
+        description: 'מספר תמונות'
+        required: true
+        type: choice
+        options:
+          - '1'
+          - '2'
+          - '3'
+          - '4'
+      size:
+        description: 'רזולוציה'
+        required: true
+        type: choice
+        options:
+          - 1024x1024
+          - 1792x1024
+          - 1024x1792
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: יצירת התמונות
+        env:
+          PROMPT: ${{ inputs.prompt }}
+          COUNT: ${{ inputs.count }}
+          SIZE: ${{ inputs.size }}
+        run: |
+          python - <<'PY'
+          import os, json, requests, zipfile
+          from pathlib import Path
+          from urllib.parse import urlparse
+
+          prompt = os.environ["PROMPT"]
+          count = int(os.environ["COUNT"])
+          size = os.environ["SIZE"]
+
+          response = requests.post(
+              "https://www.grexlabs.in/api/v1/images/generations",
+              json={
+                  "prompt": prompt,
+                  "n": count,
+                  "size": size,
+                  "response_format": "url"
+              },
+              timeout=600
+          )
+
+          if not response.ok:
+              raise Exception(
+                  f"API error {response.status_code}: {response.text[:2000]}"
+              )
+
+          result = response.json()
+          images = result.get("data", [])
+
+          if not images:
+              raise Exception("לא התקבלו תמונות מהשרת")
+
+          folder = Path("images")
+          folder.mkdir(exist_ok=True)
+
+          for i, item in enumerate(images, 1):
+              url = item.get("url")
+              if not url:
+                  raise Exception(f"חסרה כתובת לתמונה {i}")
+
+              image = requests.get(url, timeout=180)
+              image.raise_for_status()
+
+              suffix = Path(urlparse(url).path).suffix or ".png"
+              if suffix.lower() not in [".png", ".jpg", ".jpeg", ".webp"]:
+                  suffix = ".png"
+
+              (folder / f"image_{i}{suffix}").write_bytes(image.content)
+              print(f"התמונה {i} נשמרה בהצלחה")
+
+          with zipfile.ZipFile("generated-images.zip", "w") as archive:
+              for file in folder.iterdir():
+                  archive.write(file, file.name)
+
+          print("קובץ ZIP נוצר בהצלחה")
+          PY
+
+      - name: שמירת התמונות להורדה
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-images
+          path: generated-images.zip
+          retention-days: 7
