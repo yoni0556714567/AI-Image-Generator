@@ -1,100 +1,142 @@
 
-name: יצירת תמונות AI
+name: Generate Images to Google Drive
 
 on:
   workflow_dispatch:
     inputs:
       prompt:
-        description: 'תיאור התמונה'
+        description: "תיאור התמונה"
         required: true
         type: string
       count:
-        description: 'מספר תמונות'
+        description: "מספר תמונות"
         required: true
         type: choice
         options:
-          - '1'
-          - '2'
-          - '3'
-          - '4'
-      size:
-        description: 'רזולוציה'
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+        default: "1"
+      ratio:
+        description: "יחס תמונה"
         required: true
         type: choice
         options:
-          - 1024x1024
-          - 1792x1024
-          - 1024x1792
+          - "1:1"
+          - "16:9"
+          - "9:16"
+          - "4:3"
+          - "3:4"
+          - "3:2"
+          - "2:3"
+        default: "1:1"
 
 jobs:
   generate:
     runs-on: ubuntu-latest
+
     steps:
-      - name: יצירת התמונות
+      - name: Install dependencies
+        run: |
+          pip install requests google-api-python-client google-auth
+
+      - name: Generate and upload images
         env:
-          PROMPT: ${{ inputs.prompt }}
-          COUNT: ${{ inputs.count }}
-          SIZE: ${{ inputs.size }}
+          PROMPT: ${{ github.event.inputs.prompt }}
+          COUNT: ${{ github.event.inputs.count }}
+          RATIO: ${{ github.event.inputs.ratio }}
+          DRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.DRIVE_SERVICE_ACCOUNT_JSON }}
+          DRIVE_FOLDER_ID: ${{ secrets.DRIVE_FOLDER_ID }}
         run: |
           python - <<'PY'
-          import os, json, requests, zipfile
-          from pathlib import Path
-          from urllib.parse import urlparse
+          import os, json, time, requests
+          from io import BytesIO
+          from datetime import datetime
+          from google.oauth2 import service_account
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaIoBaseUpload
 
           prompt = os.environ["PROMPT"]
           count = int(os.environ["COUNT"])
-          size = os.environ["SIZE"]
+          ratio = os.environ["RATIO"]
+          folder_id = os.environ["DRIVE_FOLDER_ID"]
 
-          response = requests.post(
-              "https://www.grexlabs.in/api/v1/images/generations",
-              json={
-                  "prompt": prompt,
-                  "n": count,
-                  "size": size,
-                  "response_format": "url"
-              },
-              timeout=600
+          # Connect to Google Drive
+          info = json.loads(os.environ["DRIVE_SERVICE_ACCOUNT_JSON"])
+          credentials = service_account.Credentials.from_service_account_info(
+              info,
+              scopes=["https://www.googleapis.com/auth/drive.file"]
           )
+          drive = build("drive", "v3", credentials=credentials)
 
-          if not response.ok:
-              raise Exception(
-                  f"API error {response.status_code}: {response.text[:2000]}"
+          print("Starting image generation...")
+
+          for i in range(1, count + 1):
+              print(f"Generating image {i}/{count}...")
+
+              response = None
+              for attempt in range(3):
+                  response = requests.post(
+                      "https://freeapi.pro/api/tti",
+                      json={"prompt": prompt, "ratio": ratio},
+                      timeout=240
+                  )
+                  if response.status_code == 429 or response.status_code >= 500:
+                      print("Provider busy. Retrying...")
+                      time.sleep(10 * (attempt + 1))
+                      continue
+                  response.raise_for_status()
+                  break
+
+              response.raise_for_status()
+              result = response.json()
+
+              if not result.get("success") or not result.get("imageUrl"):
+                  raise Exception(f"Image generation failed: {result}")
+
+              image_url = result["imageUrl"]
+              if not image_url.startswith("https://"):
+                  raise Exception("Invalid image URL")
+
+              image_response = requests.get(image_url, timeout=180)
+              image_response.raise_for_status()
+
+              content_type = image_response.headers.get(
+                  "Content-Type", ""
+              ).split(";")[0].lower()
+
+              extensions = {
+                  "image/jpeg": "jpg",
+                  "image/png": "png",
+                  "image/webp": "webp"
+              }
+              if content_type not in extensions:
+                  raise Exception(f"Unexpected image type: {content_type}")
+
+              extension = extensions[content_type]
+              filename = (
+                  datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+                  + f"_image_{i}.{extension}"
               )
 
-          result = response.json()
-          images = result.get("data", [])
+              media = MediaIoBaseUpload(
+                  BytesIO(image_response.content),
+                  mimetype=content_type,
+                  resumable=True
+              )
 
-          if not images:
-              raise Exception("לא התקבלו תמונות מהשרת")
+              uploaded = drive.files().create(
+                  body={
+                      "name": filename,
+                      "parents": [folder_id]
+                  },
+                  media_body=media,
+                  fields="id,name,webViewLink"
+              ).execute()
 
-          folder = Path("images")
-          folder.mkdir(exist_ok=True)
+              print("Uploaded:", uploaded["name"])
+              print("Google Drive:", uploaded.get("webViewLink", ""))
 
-          for i, item in enumerate(images, 1):
-              url = item.get("url")
-              if not url:
-                  raise Exception(f"חסרה כתובת לתמונה {i}")
-
-              image = requests.get(url, timeout=180)
-              image.raise_for_status()
-
-              suffix = Path(urlparse(url).path).suffix or ".png"
-              if suffix.lower() not in [".png", ".jpg", ".jpeg", ".webp"]:
-                  suffix = ".png"
-
-              (folder / f"image_{i}{suffix}").write_bytes(image.content)
-              print(f"התמונה {i} נשמרה בהצלחה")
-
-          with zipfile.ZipFile("generated-images.zip", "w") as archive:
-              for file in folder.iterdir():
-                  archive.write(file, file.name)
-
-          print("קובץ ZIP נוצר בהצלחה")
+          print("All images uploaded successfully!")
           PY
-
-      - name: שמירת התמונות להורדה
-        uses: actions/upload-artifact@v4
-        with:
-          name: generated-images
-          path: generated-images.zip
-          retention-days: 7
