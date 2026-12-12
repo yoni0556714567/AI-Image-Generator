@@ -12,24 +12,13 @@ on:
         description: "מספר תמונות"
         required: true
         type: choice
-        options:
-          - "1"
-          - "2"
-          - "3"
-          - "4"
+        options: ["1", "2", "3", "4"]
         default: "1"
       ratio:
         description: "יחס תמונה"
         required: true
         type: choice
-        options:
-          - "1:1"
-          - "16:9"
-          - "9:16"
-          - "4:3"
-          - "3:4"
-          - "3:2"
-          - "2:3"
+        options: ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"]
         default: "1:1"
 
 jobs:
@@ -39,67 +28,97 @@ jobs:
     steps:
       - name: Install dependencies
         run: |
-          pip install requests google-api-python-client google-auth
+          sudo apt-get update
+          sudo apt-get install -y rclone
+          pip install requests
+
+      - name: Configure Google Drive
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          if [ -z "$RCLONE_CONF" ]; then
+            echo "RCLONE_CONF secret is missing"
+            exit 1
+          fi
+
+          mkdir -p "$HOME/.config/rclone"
+          printf '%s' "$RCLONE_CONF" > "$HOME/.config/rclone/rclone.conf"
+          chmod 600 "$HOME/.config/rclone/rclone.conf"
+
+          rclone lsd mydrive:
 
       - name: Generate and upload images
         env:
-          PROMPT: ${{ github.event.inputs.prompt }}
-          COUNT: ${{ github.event.inputs.count }}
-          RATIO: ${{ github.event.inputs.ratio }}
-          DRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.DRIVE_SERVICE_ACCOUNT_JSON }}
-          DRIVE_FOLDER_ID: ${{ secrets.DRIVE_FOLDER_ID }}
+          PROMPT: ${{ inputs.prompt }}
+          COUNT: ${{ inputs.count }}
+          RATIO: ${{ inputs.ratio }}
         run: |
           python - <<'PY'
-          import os, json, time, requests
-          from io import BytesIO
-          from datetime import datetime
-          from google.oauth2 import service_account
-          from googleapiclient.discovery import build
-          from googleapiclient.http import MediaIoBaseUpload
+          import os
+          import time
+          import requests
+          from datetime import datetime, timezone
 
           prompt = os.environ["PROMPT"]
           count = int(os.environ["COUNT"])
           ratio = os.environ["RATIO"]
-          folder_id = os.environ["DRIVE_FOLDER_ID"]
 
-          # Connect to Google Drive
-          info = json.loads(os.environ["DRIVE_SERVICE_ACCOUNT_JSON"])
-          credentials = service_account.Credentials.from_service_account_info(
-              info,
-              scopes=["https://www.googleapis.com/auth/drive.file"]
-          )
-          drive = build("drive", "v3", credentials=credentials)
-
-          print("Starting image generation...")
+          session = requests.Session()
 
           for i in range(1, count + 1):
               print(f"Generating image {i}/{count}...")
 
               response = None
-              for attempt in range(3):
-                  response = requests.post(
-                      "https://freeapi.pro/api/tti",
-                      json={"prompt": prompt, "ratio": ratio},
-                      timeout=240
-                  )
-                  if response.status_code == 429 or response.status_code >= 500:
-                      print("Provider busy. Retrying...")
-                      time.sleep(10 * (attempt + 1))
-                      continue
-                  response.raise_for_status()
-                  break
 
-              response.raise_for_status()
-              result = response.json()
+              for attempt in range(3):
+                  try:
+                      response = session.post(
+                          "https://freeapi.pro/api/tti",
+                          json={
+                              "prompt": prompt,
+                              "ratio": ratio
+                          },
+                          timeout=240
+                      )
+
+                      if response.status_code == 429 or response.status_code >= 500:
+                          print(f"Server busy: HTTP {response.status_code}")
+                          if attempt < 2:
+                              time.sleep(10 * (attempt + 1))
+                              continue
+
+                      response.raise_for_status()
+
+                      if not response.text.strip():
+                          raise RuntimeError("API returned an empty response")
+
+                      try:
+                          result = response.json()
+                      except ValueError:
+                          print("Invalid API response:")
+                          print(response.text[:2000])
+                          raise RuntimeError("API did not return valid JSON")
+
+                      break
+
+                  except requests.RequestException as error:
+                      if attempt == 2:
+                          raise RuntimeError(f"API request failed: {error}")
+                      print(f"Request failed: {error}. Retrying...")
+                      time.sleep(10 * (attempt + 1))
+
+              if not isinstance(result, dict):
+                  raise RuntimeError("Unexpected API response format")
 
               if not result.get("success") or not result.get("imageUrl"):
-                  raise Exception(f"Image generation failed: {result}")
+                  raise RuntimeError(f"Image generation failed: {result}")
 
               image_url = result["imageUrl"]
-              if not image_url.startswith("https://"):
-                  raise Exception("Invalid image URL")
 
-              image_response = requests.get(image_url, timeout=180)
+              if not image_url.startswith("https://"):
+                  raise RuntimeError("Invalid image URL")
+
+              image_response = session.get(image_url, timeout=180)
               image_response.raise_for_status()
 
               content_type = image_response.headers.get(
@@ -111,32 +130,28 @@ jobs:
                   "image/png": "png",
                   "image/webp": "webp"
               }
+
               if content_type not in extensions:
-                  raise Exception(f"Unexpected image type: {content_type}")
+                  raise RuntimeError(
+                      f"Unexpected image type: {content_type}"
+                  )
 
-              extension = extensions[content_type]
-              filename = (
-                  datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-                  + f"_image_{i}.{extension}"
+              timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+              filename = f"{timestamp}_image_{i}.{extensions[content_type]}"
+
+              with open(filename, "wb") as file:
+                  file.write(image_response.content)
+
+              print(f"Uploading {filename} to Google Drive...")
+
+              import subprocess
+
+              subprocess.run(
+                  ["rclone", "copyto", filename, f"mydrive:Downloads/{filename}"],
+                  check=True
               )
 
-              media = MediaIoBaseUpload(
-                  BytesIO(image_response.content),
-                  mimetype=content_type,
-                  resumable=True
-              )
-
-              uploaded = drive.files().create(
-                  body={
-                      "name": filename,
-                      "parents": [folder_id]
-                  },
-                  media_body=media,
-                  fields="id,name,webViewLink"
-              ).execute()
-
-              print("Uploaded:", uploaded["name"])
-              print("Google Drive:", uploaded.get("webViewLink", ""))
+              print(f"Uploaded successfully: {filename}")
 
           print("All images uploaded successfully!")
           PY
