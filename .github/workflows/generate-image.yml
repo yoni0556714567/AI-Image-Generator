@@ -30,7 +30,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y rclone
-          pip install requests
+          python -m pip install requests
 
       - name: Configure Google Drive
         env:
@@ -57,97 +57,119 @@ jobs:
           import os
           import time
           import requests
+          import subprocess
           from datetime import datetime, timezone
 
           prompt = os.environ["PROMPT"]
           count = int(os.environ["COUNT"])
           ratio = os.environ["RATIO"]
 
+          sizes = {
+              "1:1": "1024x1024",
+              "16:9": "1792x1024",
+              "9:16": "1024x1792",
+              "4:3": "1365x1024",
+              "3:4": "1024x1365",
+              "3:2": "1536x1024",
+              "2:3": "1024x1536"
+          }
+
           session = requests.Session()
+          endpoint = "https://www.grexlabs.in/api/v1/images/generations"
 
-          for i in range(1, count + 1):
-              print(f"Generating image {i}/{count}...")
+          print(f"Requesting {count} image(s) from GrexLabs...")
 
-              response = None
+          payload = {
+              "prompt": prompt,
+              "n": count,
+              "size": sizes[ratio],
+              "model": "auto",
+              "response_format": "url"
+          }
 
-              for attempt in range(3):
-                  try:
-                      response = session.post(
-                          "https://freeapi.pro/api/tti",
-                          json={
-                              "prompt": prompt,
-                              "ratio": ratio
-                          },
-                          timeout=240
+          result = None
+
+          for attempt in range(4):
+              try:
+                  response = session.post(
+                      endpoint,
+                      json=payload,
+                      headers={"Content-Type": "application/json"},
+                      timeout=600
+                  )
+
+                  if response.status_code in (429, 500, 502, 503, 504):
+                      print(f"Temporary API error: HTTP {response.status_code}")
+                      if attempt < 3:
+                          wait = int(response.headers.get("Retry-After", 0))
+                          time.sleep(max(wait, 15 * (attempt + 1)))
+                          continue
+
+                  response.raise_for_status()
+                  result = response.json()
+                  break
+
+              except (requests.RequestException, ValueError) as error:
+                  if attempt == 3:
+                      raise RuntimeError(
+                          f"GrexLabs request failed: {error}"
                       )
+                  print(f"Request failed: {error}. Retrying...")
+                  time.sleep(15 * (attempt + 1))
 
-                      if response.status_code == 429 or response.status_code >= 500:
-                          print(f"Server busy: HTTP {response.status_code}")
-                          if attempt < 2:
-                              time.sleep(10 * (attempt + 1))
-                              continue
+          if not isinstance(result, dict):
+              raise RuntimeError("Unexpected API response")
 
-                      response.raise_for_status()
+          images = result.get("data")
 
-                      if not response.text.strip():
-                          raise RuntimeError("API returned an empty response")
+          if not isinstance(images, list) or not images:
+              raise RuntimeError(f"No images returned: {result}")
 
-                      try:
-                          result = response.json()
-                      except ValueError:
-                          print("Invalid API response:")
-                          print(response.text[:2000])
-                          raise RuntimeError("API did not return valid JSON")
+          print(f"GrexLabs returned {len(images)} image(s).")
 
-                      break
+          timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 
-                  except requests.RequestException as error:
-                      if attempt == 2:
-                          raise RuntimeError(f"API request failed: {error}")
-                      print(f"Request failed: {error}. Retrying...")
-                      time.sleep(10 * (attempt + 1))
+          extensions = {
+              "image/jpeg": "jpg",
+              "image/png": "png",
+              "image/webp": "webp"
+          }
 
-              if not isinstance(result, dict):
-                  raise RuntimeError("Unexpected API response format")
+          for i, item in enumerate(images, 1):
+              image_url = item.get("url") if isinstance(item, dict) else None
 
-              if not result.get("success") or not result.get("imageUrl"):
-                  raise RuntimeError(f"Image generation failed: {result}")
+              if not image_url or not image_url.startswith("https://"):
+                  raise RuntimeError(f"Invalid image URL for image {i}")
 
-              image_url = result["imageUrl"]
+              print(f"Downloading image {i}/{len(images)}...")
 
-              if not image_url.startswith("https://"):
-                  raise RuntimeError("Invalid image URL")
-
-              image_response = session.get(image_url, timeout=180)
+              image_response = session.get(image_url, timeout=240)
               image_response.raise_for_status()
 
               content_type = image_response.headers.get(
                   "Content-Type", ""
               ).split(";")[0].lower()
 
-              extensions = {
-                  "image/jpeg": "jpg",
-                  "image/png": "png",
-                  "image/webp": "webp"
-              }
-
               if content_type not in extensions:
                   raise RuntimeError(
                       f"Unexpected image type: {content_type}"
                   )
 
-              timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-              filename = f"{timestamp}_image_{i}.{extensions[content_type]}"
+              filename = (
+                  f"{timestamp}_image_{i}.{extensions[content_type]}"
+              )
 
               with open(filename, "wb") as file:
                   file.write(image_response.content)
 
               print(f"Uploading {filename} to Google Drive...")
 
-              import subprocess
-
               subprocess.run(
-                  ["rclone", "copyto", filename, f"mydrive:Downloads/{filename}"],
+                  [
+                      "rclone", "copyto",
+                      filename,
+                      f"mydrive:Downloads/{filename}"
+                  ],
                   check=True
               )
 
