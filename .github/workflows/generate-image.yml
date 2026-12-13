@@ -1,22 +1,71 @@
 
-name: Download Image to Google Drive
+name: AI Image Generator to Google Drive
 
 on:
   workflow_dispatch:
     inputs:
-      image_url:
-        description: "קישור ישיר לתמונה"
+      prompt:
+        description: "תיאור התמונה"
         required: true
         type: string
 
+      count:
+        description: "מספר תמונות"
+        required: true
+        type: choice
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+        default: "1"
+
+      ratio:
+        description: "יחס ממדים"
+        required: true
+        type: choice
+        options:
+          - "1:1"
+          - "16:9"
+          - "9:16"
+          - "4:3"
+          - "3:4"
+          - "3:2"
+          - "2:3"
+        default: "1:1"
+
+      model:
+        description: "מודל יצירת תמונות"
+        required: true
+        type: choice
+        options:
+          - "flux"
+          - "seedream"
+          - "nanobanana"
+          - "turbo-img"
+          - "kontext"
+          - "hd"
+        default: "flux"
+
+      quality:
+        description: "העדפת מהירות או איכות (למודל HD בלבד)"
+        required: true
+        type: choice
+        options:
+          - "quality"
+          - "speed"
+        default: "quality"
+
 jobs:
-  download:
+  generate:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
-      - name: Install rclone
+      - name: Install tools
         run: |
-          curl https://rclone.org/install.sh | sudo bash
+          sudo apt-get update
+          sudo apt-get install -y rclone python3-requests
 
       - name: Configure Google Drive
         env:
@@ -26,18 +75,150 @@ jobs:
           printf '%s' "$RCLONE_CONF" > "$HOME/.config/rclone/rclone.conf"
           chmod 600 "$HOME/.config/rclone/rclone.conf"
 
-      - name: Download image to Google Drive
+      - name: Generate images and upload to Drive
         env:
-          IMAGE_URL: ${{ inputs.image_url }}
+          PROMPT: ${{ inputs.prompt }}
+          COUNT: ${{ inputs.count }}
+          RATIO: ${{ inputs.ratio }}
+          MODEL: ${{ inputs.model }}
+          QUALITY: ${{ inputs.quality }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
-          if [[ ! "$IMAGE_URL" =~ ^https?:// ]]; then
-            echo "Invalid image URL"
-            exit 1
-          fi
+          python3 <<'PY'
+          import os
+          import time
+          import requests
+          import subprocess
+          import sys
 
-          rclone copyurl \
-            --auto-filename \
-            --header-filename \
-            --print-filename \
-            "$IMAGE_URL" \
-            "mydrive:Downloads"
+          prompt = os.environ["PROMPT"].strip()
+          count = int(os.environ["COUNT"])
+          ratio = os.environ["RATIO"]
+          model = os.environ["MODEL"]
+          quality = os.environ["QUALITY"]
+          run_number = os.environ["RUN_NUMBER"]
+
+          if not prompt:
+              raise SystemExit("Prompt is empty")
+
+          if len(prompt) > 850:
+              raise SystemExit("Prompt is too long (maximum 850 characters)")
+
+          full_prompt = (
+              prompt
+              + f". Composition and aspect ratio: {ratio}."
+          )
+
+          api = "https://vexa-ai.pages.dev/image"
+
+          extensions = {
+              "image/png": "png",
+              "image/jpeg": "jpg",
+              "image/webp": "webp",
+              "image/gif": "gif"
+          }
+
+          success_count = 0
+
+          for i in range(1, count + 1):
+              print(f"Generating image {i}/{count} with {model}...")
+
+              payload = {
+                  "prompt": full_prompt,
+                  "model": model
+              }
+
+              if model == "hd":
+                  payload["preference"] = quality
+
+              data = None
+
+              for attempt in range(3):
+                  try:
+                      response = requests.post(
+                          api,
+                          json=payload,
+                          timeout=240
+                      )
+                      response.raise_for_status()
+                      data = response.json()
+
+                      if not data.get("success"):
+                          raise RuntimeError(
+                              data.get("error", "Generation failed")
+                          )
+
+                      break
+
+                  except Exception as e:
+                      print(f"Attempt {attempt + 1} failed: {e}")
+                      if attempt == 2:
+                          raise
+                      time.sleep(5)
+
+              image_url = data.get("proxy_url", "")
+
+              if not image_url.startswith(
+                  "https://vexa-ai.pages.dev/image/proxy/"
+              ):
+                  raise RuntimeError("Invalid image URL returned by API")
+
+              print("Image generated. Sending directly to Google Drive...")
+
+              with requests.get(
+                  image_url,
+                  stream=True,
+                  timeout=180
+              ) as img:
+                  img.raise_for_status()
+
+                  content_type = img.headers.get(
+                      "Content-Type", ""
+                  ).split(";")[0].lower()
+
+                  extension = extensions.get(content_type)
+
+                  if not extension:
+                      raise RuntimeError(
+                          f"Unsupported image type: {content_type}"
+                      )
+
+                  filename = (
+                      f"AI_Image_{run_number}_{i}.{extension}"
+                  )
+
+                  destination = f"mydrive:Downloads/{filename}"
+
+                  process = subprocess.Popen(
+                      ["rclone", "rcat", destination],
+                      stdin=subprocess.PIPE
+                  )
+
+                  try:
+                      for chunk in img.iter_content(
+                          chunk_size=1024 * 256
+                      ):
+                          if chunk:
+                              process.stdin.write(chunk)
+
+                      process.stdin.close()
+                      result = process.wait()
+
+                      if result != 0:
+                          raise RuntimeError(
+                              "Google Drive upload failed"
+                          )
+
+                  except Exception:
+                      if process.poll() is None:
+                          process.kill()
+                      raise
+
+              success_count += 1
+              print(f"Uploaded: {filename}")
+
+          print(
+              f"Finished successfully: "
+              f"{success_count}/{count} images uploaded."
+          )
+          PY
